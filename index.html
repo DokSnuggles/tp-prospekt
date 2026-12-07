@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thomas Philipps – aktuelles Prospekt</title>
+<!--
+  Zeigt automatisch das aktuelle Thomas-Philipps-Prospekt und blättert alle X Sekunden um.
+  Für Hikvision FocSign als Webseiten-/URL-Material in einem Fensterbereich gedacht.
+
+  Funktionsweise:
+    Die Prospekte liegen unter
+      https://www.thomas-philipps.de/prospekte/catalogs/KW<Woche>_<Jahr>/large/bk_<Seite>.jpg
+    Die Seite ermittelt die aktuelle ISO-Kalenderwoche, sucht das passende Prospekt
+    (bei Bedarf bis zu 3 Wochen zurück), zählt die Seiten und zeigt sie nacheinander.
+    Jede Stunde wird geprüft, ob es ein neues Prospekt gibt (Wochenwechsel am Montag).
+
+  Einstellungen: im Block CONFIG weiter unten im Skript (für den Upload in FocSign).
+  Alternativ als URL-Parameter (überschreiben CONFIG), z. B. index.html?interval=10&fit=contain&bg=000000
+    interval  Sekunden pro Seite (Standard 10)
+    fit       contain = ganze Seite sichtbar (Standard) | cover = Bereich füllen, Rand wird abgeschnitten
+    bg        Hintergrundfarbe als Hex ohne # (Standard ffffff)
+    catalog   festes Prospekt erzwingen, z. B. KW50_2026
+    quality   large (944x1753, Standard) | normal (625x1161, kleiner/schneller)
+    fade      Überblendzeit in Millisekunden (Standard 600, 0 = aus)
+    debug     1 = Statuszeile einblenden
+-->
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #fff; cursor: none; }
+  #stage { position: relative; width: 100vw; height: 100vh; }
+  #stage img {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: contain; opacity: 0; transition: opacity 600ms ease-in-out;
+  }
+  #stage img.show { opacity: 1; }
+  #msg {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font: 600 4vmin/1.3 system-ui, sans-serif; color: #888; text-align: center; padding: 1em;
+  }
+  #debug {
+    position: absolute; left: 0; bottom: 0; padding: 4px 8px; display: none;
+    font: 12px monospace; color: #fff; background: rgba(0,0,0,.6);
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="msg">Prospekt wird geladen …</div>
+  <img id="a" alt="">
+  <img id="b" alt="">
+</div>
+<div id="debug"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var BASE = "https://www.thomas-philipps.de/prospekte/catalogs/";
+  var MAX_PAGES = 80;            // Obergrenze beim Seitenzählen
+  var WEEKS_BACK = 3;            // so viele Wochen zurück suchen, falls die aktuelle fehlt
+  var RECHECK_MS = 60 * 60 * 1000; // stündlich nach neuem Prospekt schauen
+
+  // ===== EINSTELLUNGEN (gelten, wenn keine URL-Parameter angegeben sind, z. B. beim Upload in FocSign) =====
+  var CONFIG = {
+    interval: 10,        // Sekunden pro Seite
+    fit: "contain",      // "contain" = ganze Seite sichtbar | "cover" = Bereich füllen (Rand wird abgeschnitten)
+    bg: "ffffff",        // Hintergrundfarbe (Hex ohne #)
+    catalog: "",         // leer = automatisch aktuelles Prospekt, sonst z. B. "KW50_2026"
+    quality: "large",    // "large" (944x1753) | "normal" (625x1161)
+    fade: 600,           // Überblendzeit in ms, 0 = aus
+    debug: false         // true = Statuszeile einblenden
+  };
+  // ==========================================================================================================
+
+  var q;
+  try { q = new URLSearchParams(location.search); } catch (e) { q = { get: function () { return null; }, has: function () { return false; } }; }
+  function opt(name) { var v = q.get(name); return v === null || v === "" ? String(CONFIG[name]) : v; }
+
+  var intervalMs = Math.max(2, parseFloat(opt("interval")) || 10) * 1000;
+  var fit = opt("fit") === "cover" ? "cover" : "contain";
+  var bg = /^[0-9a-f]{3,8}$/i.test(opt("bg")) ? "#" + opt("bg") : "#ffffff";
+  var forced = opt("catalog");
+  var quality = opt("quality") === "normal" ? "normal" : "large";
+  var fade = Math.max(0, parseInt(opt("fade"), 10) || 0);
+  var debug = opt("debug") === "1" || opt("debug") === "true";
+
+  var imgs = [document.getElementById("a"), document.getElementById("b")];
+  var msg = document.getElementById("msg");
+  var dbg = document.getElementById("debug");
+
+  document.documentElement.style.background = bg;
+  document.body.style.background = bg;
+  imgs.forEach(function (im) {
+    im.style.objectFit = fit;
+    im.style.transitionDuration = fade + "ms";
+  });
+  if (debug) dbg.style.display = "block";
+
+  var state = { catalog: null, pages: 0, page: 0, front: 0, timer: null };
+
+  function log(t) {
+    if (debug) dbg.textContent = t;
+    if (window.console) console.log("[Prospekt] " + t);
+  }
+
+  // ISO-8601-Kalenderwoche (Montag = Wochenbeginn), wie bei "KW50_2026"
+  function isoWeek(date) {
+    var d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+    var day = d.getUTCDay() || 7;
+    d.setUTCDate(d.getUTCDate() + 4 - day);
+    var yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+    return { week: Math.ceil(((d - yearStart) / 86400000 + 1) / 7), year: d.getUTCFullYear() };
+  }
+
+  function catalogName(date) {
+    var w = isoWeek(date);
+    return "KW" + (w.week < 10 ? "0" + w.week : w.week) + "_" + w.year;
+  }
+
+  function pageUrl(catalog, n) {
+    return BASE + encodeURIComponent(catalog) + "/" + quality + "/bk_" + n + ".jpg";
+  }
+
+  // Lädt ein Bild; true wenn vorhanden. Ein <img> braucht kein CORS, daher klappt das von jeder Domain.
+  function probe(url) {
+    return new Promise(function (resolve) {
+      var im = new Image();
+      var done = false;
+      var to = setTimeout(function () { finish(false); }, 20000);
+      function finish(ok) { if (!done) { done = true; clearTimeout(to); resolve(ok); } }
+      im.onload = function () { finish(im.naturalWidth > 0); };
+      im.onerror = function () { finish(false); };
+      im.src = url;
+    });
+  }
+
+  // Zahl der Seiten per Binärsuche ermitteln (bk_1 … bk_N existieren, bk_N+1 nicht)
+  function countPages(catalog) {
+    var lo = 1, hi = 2;
+    function grow() {
+      return probe(pageUrl(catalog, hi)).then(function (ok) {
+        if (ok && hi < MAX_PAGES) { lo = hi; hi = Math.min(hi * 2, MAX_PAGES); return grow(); }
+        if (ok) return hi; // MAX_PAGES erreicht
+        return narrow();
+      });
+    }
+    function narrow() {
+      if (hi - lo <= 1) return Promise.resolve(lo);
+      var mid = Math.floor((lo + hi) / 2);
+      return probe(pageUrl(catalog, mid)).then(function (ok) {
+        if (ok) lo = mid; else hi = mid;
+        return narrow();
+      });
+    }
+    return grow();
+  }
+
+  function candidates() {
+    if (forced) return [forced];
+    var list = [];
+    var now = new Date();
+    for (var i = 0; i <= WEEKS_BACK; i++) {
+      list.push(catalogName(new Date(now.getTime() - i * 7 * 86400000)));
+    }
+    return list;
+  }
+
+  function findCatalog() {
+    var list = candidates();
+    function next(i) {
+      if (i >= list.length) return Promise.resolve(null);
+      return probe(pageUrl(list[i], 1)).then(function (ok) {
+        return ok ? list[i] : next(i + 1);
+      });
+    }
+    return next(0);
+  }
+
+  function showPage(n) {
+    var back = imgs[1 - state.front];
+    var front = imgs[state.front];
+    var url = pageUrl(state.catalog, n);
+    back.onload = function () {
+      back.classList.add("show");
+      front.classList.remove("show");
+      state.front = 1 - state.front;
+      msg.style.display = "none";
+      log(state.catalog + "  Seite " + n + "/" + state.pages);
+      // nächste Seite vorladen
+      var pre = new Image();
+      pre.src = pageUrl(state.catalog, n % state.pages + 1);
+    };
+    back.onerror = function () { log("Fehler beim Laden: " + url); };
+    back.src = url;
+  }
+
+  function start(catalog, pages) {
+    clearInterval(state.timer);
+    state.catalog = catalog;
+    state.pages = pages;
+    state.page = 1;
+    showPage(state.page);
+    if (pages > 1) {
+      state.timer = setInterval(function () {
+        state.page = state.page % state.pages + 1;
+        showPage(state.page);
+      }, intervalMs);
+    }
+  }
+
+  function refresh() {
+    return findCatalog().then(function (catalog) {
+      if (!catalog) {
+        log("Kein Prospekt gefunden");
+        if (!state.catalog) msg.textContent = "Aktuelles Prospekt nicht erreichbar – neuer Versuch folgt.";
+        return;
+      }
+      return countPages(catalog).then(function (pages) {
+        if (catalog !== state.catalog || pages !== state.pages) {
+          log("Prospekt " + catalog + " mit " + pages + " Seiten");
+          start(catalog, pages);
+        }
+      });
+    }).catch(function (e) { log("Fehler: " + e); });
+  }
+
+  refresh().then(function () {
+    // bis ein Prospekt da ist: jede Minute, danach stündlich prüfen
+    (function loop() {
+      setTimeout(function () { refresh().then(loop); }, state.catalog ? RECHECK_MS : 60000);
+    })();
+  });
+})();
+</script>
+</body>
+</html>
